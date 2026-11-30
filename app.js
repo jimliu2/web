@@ -286,6 +286,73 @@ const HOUR_SLOTS = [
 const OVERTIME_START_INDEX = 10; // 18:00-21:00 為加班時段 (索引 10, 11, 12)
 const OVERTIME_STATE = 4;        // 加班勾選狀態值
 
+// 附件上傳設定 (Supabase Storage)
+const STORAGE_BUCKET = 'attachments';
+const MAX_UPLOAD_MB = 50;
+const MAX_UPLOAD_BYTES = MAX_UPLOAD_MB * 1024 * 1024;
+
+function buildStoragePath(folder, originalName) {
+  const safeName = originalName || 'file';
+  const extMatch = safeName.match(/(\.[a-zA-Z0-9]{1,10})$/);
+  const ext = extMatch ? extMatch[1].toLowerCase() : '';
+  const rand = Math.random().toString(36).substring(2, 8);
+  return `${folder}/${Date.now()}_${rand}${ext}`;
+}
+
+function triggerDownloadLink(href, filename) {
+  const link = document.createElement('a');
+  link.href = href;
+  link.download = filename || 'download';
+  document.body.appendChild(link);
+  link.click();
+  document.body.removeChild(link);
+}
+
+async function downloadFileAttachment(fileData) {
+  if (!fileData) {
+    showToast('檔案資料無效或已損毀。', 'danger');
+    return;
+  }
+
+  // 1. 尚未上傳的本地暫存 File 物件
+  if (fileData.file instanceof File) {
+    const url = URL.createObjectURL(fileData.file);
+    triggerDownloadLink(url, fileData.name);
+    setTimeout(() => URL.revokeObjectURL(url), 10000);
+    showToast(`開始下載檔案：${fileData.name}`, 'success');
+    return;
+  }
+
+  // 2. Supabase Storage 雲端檔案
+  if (fileData.storagePath) {
+    if (!supabaseClient) return;
+    showToast(`正在下載檔案「${fileData.name}」...`, 'info');
+    const { data, error } = await supabaseClient.storage
+      .from(STORAGE_BUCKET)
+      .download(fileData.storagePath);
+
+    if (error || !data) {
+      showToast(`檔案下載失敗：${error ? error.message : '找不到檔案'}`, 'danger');
+      return;
+    }
+
+    const url = URL.createObjectURL(data);
+    triggerDownloadLink(url, fileData.name);
+    setTimeout(() => URL.revokeObjectURL(url), 10000);
+    showToast(`開始下載檔案：${fileData.name}`, 'success');
+    return;
+  }
+
+  // 3. 向下相容舊版 Base64 附件
+  if (fileData.base64) {
+    triggerDownloadLink(fileData.base64, fileData.name);
+    showToast(`開始下載檔案：${fileData.name}`, 'success');
+    return;
+  }
+
+  showToast('檔案資料無效或已損毀。', 'danger');
+}
+
 const WEEKDAYS = {
   monday: '星期一',
   tuesday: '星期二',
@@ -2377,20 +2444,9 @@ function renderAttachmentItem(commentId, fileData, senderName) {
 }
 
 // 下載附件
-function downloadAttachment(commentId) {
+async function downloadAttachment(commentId) {
   const fileData = currentTaskAttachments[commentId];
-  if (!fileData || !fileData.base64) {
-    showToast('檔案資料無效或已損毀。', 'danger');
-    return;
-  }
-  
-  const link = document.createElement('a');
-  link.href = fileData.base64;
-  link.download = fileData.name;
-  document.body.appendChild(link);
-  link.click();
-  document.body.removeChild(link);
-  showToast(`開始下載檔案：${fileData.name}`, 'success');
+  await downloadFileAttachment(fileData);
 }
 
 // 格式化檔案大小
@@ -2448,52 +2504,53 @@ function handleTaskFileSelect(e) {
   }
 }
 
-// 處理檔案並進行 Base64 編碼上傳
-function processFileForUpload(file) {
-  if (!currentTaskDetail) return;
+// 處理檔案並上傳至 Supabase Storage
+async function processFileForUpload(file) {
+  if (!currentTaskDetail || !supabaseClient) return;
   
-  // 限制檔案大小為 10MB
-  const maxBytes = 10 * 1024 * 1024;
-  if (file.size > maxBytes) {
-    showToast('檔案大小超過限制 (最大 10MB)。', 'warning');
+  // 限制檔案大小為 50MB
+  if (file.size > MAX_UPLOAD_BYTES) {
+    showToast(`檔案大小超過限制 (最大 ${MAX_UPLOAD_MB}MB)。`, 'warning');
     return;
   }
 
-  showToast(`正在讀取檔案「${file.name}」...`, 'info');
+  const storagePath = buildStoragePath(`tasks/${currentTaskDetail.id}`, file.name);
+  showToast(`正在上傳檔案「${file.name}」到雲端...`, 'info');
 
-  const reader = new FileReader();
-  reader.onload = async function(e) {
-    const base64Data = e.target.result;
-    
-    const payload = {
-      name: file.name,
-      type: file.type,
-      size: file.size,
-      base64: base64Data
-    };
-
-    showToast('正在上傳檔案到雲端...', 'info');
-
-    const { error } = await supabaseClient.from('task_comments').insert({
-      task_id: currentTaskDetail.id,
-      sender_name: currentUser.name,
-      text: '[file-attachment]' + JSON.stringify(payload)
+  const { error: uploadError } = await supabaseClient.storage
+    .from(STORAGE_BUCKET)
+    .upload(storagePath, file, {
+      contentType: file.type || 'application/octet-stream',
+      upsert: false
     });
 
-    if (error) {
-      showToast(`檔案上傳失敗：${error.message}`, 'danger');
-    } else {
-      showToast(`檔案「${file.name}」上傳成功！`, 'success');
-      await logActivity(`${currentUser.name} 在任務「${currentTaskDetail.title}」中上傳了檔案「${file.name}」。`);
-      await renderComments();
-    }
+  if (uploadError) {
+    showToast(`檔案上傳失敗：${uploadError.message}`, 'danger');
+    return;
+  }
+
+  const payload = {
+    name: file.name,
+    type: file.type,
+    size: file.size,
+    storagePath: storagePath
   };
-  
-  reader.onerror = function() {
-    showToast('讀取檔案失敗。', 'danger');
-  };
-  
-  reader.readAsDataURL(file);
+
+  const { error } = await supabaseClient.from('task_comments').insert({
+    task_id: currentTaskDetail.id,
+    sender_name: currentUser.name,
+    text: '[file-attachment]' + JSON.stringify(payload)
+  });
+
+  if (error) {
+    // 若資料庫寫入失敗，清除剛上傳的 Storage 檔案避免殘留
+    await supabaseClient.storage.from(STORAGE_BUCKET).remove([storagePath]);
+    showToast(`檔案紀錄寫入失敗：${error.message}`, 'danger');
+  } else {
+    showToast(`檔案「${file.name}」上傳成功！`, 'success');
+    await logActivity(`${currentUser.name} 在任務「${currentTaskDetail.title}」中上傳了檔案「${file.name}」。`);
+    await renderComments();
+  }
 }
 
 // 刪除附件
@@ -2502,6 +2559,7 @@ async function deleteAttachment(commentId, fileName) {
   if (!confirm(`確定要刪除檔案「${fileName}」嗎？此動作將無法復原。`)) return;
 
   showToast('正在從雲端刪除檔案...', 'info');
+  const fileData = currentTaskAttachments[commentId];
 
   const { error } = await supabaseClient
     .from('task_comments')
@@ -2511,6 +2569,15 @@ async function deleteAttachment(commentId, fileName) {
   if (error) {
     showToast(`檔案刪除失敗：${error.message}`, 'danger');
   } else {
+    if (fileData && fileData.storagePath) {
+      const { error: storageErr } = await supabaseClient.storage
+        .from(STORAGE_BUCKET)
+        .remove([fileData.storagePath]);
+      if (storageErr) {
+        console.warn('清除 Storage 檔案失敗:', storageErr);
+      }
+    }
+
     showToast(`檔案「${fileName}」已成功刪除。`, 'success');
     if (currentTaskAttachments[commentId]) {
       delete currentTaskAttachments[commentId];
@@ -2575,6 +2642,7 @@ function initRdReportDropdown() {
 }
 
 let tempReportAttachment = null;
+let savedReportStoragePath = null;
 
 async function loadUserReportByWeek() {
   if (!supabaseClient) return;
@@ -2591,6 +2659,8 @@ async function loadUserReportByWeek() {
   const probInput = document.getElementById('report-problems');
   const custInput = document.getElementById('report-custom');
 
+  savedReportStoragePath = null;
+
   if (report) {
     progInput.value = report.progress_text;
     probInput.value = report.problems_text;
@@ -2602,6 +2672,9 @@ async function loadUserReportByWeek() {
       customText = parts[0];
       try {
         tempReportAttachment = JSON.parse(parts[1]);
+        if (tempReportAttachment && tempReportAttachment.storagePath) {
+          savedReportStoragePath = tempReportAttachment.storagePath;
+        }
       } catch (err) {
         console.error('解析週報附件錯誤:', err);
       }
@@ -2659,15 +2732,8 @@ function renderReportAttachmentDisplay() {
   container.appendChild(item);
 }
 
-function downloadTempReportAttachment() {
-  if (!tempReportAttachment || !tempReportAttachment.base64) return;
-  const link = document.createElement('a');
-  link.href = tempReportAttachment.base64;
-  link.download = tempReportAttachment.name;
-  document.body.appendChild(link);
-  link.click();
-  document.body.removeChild(link);
-  showToast(`開始下載附件：${tempReportAttachment.name}`, 'success');
+async function downloadTempReportAttachment() {
+  await downloadFileAttachment(tempReportAttachment);
 }
 
 function removeReportAttachment() {
@@ -2703,32 +2769,21 @@ function handleReportFileSelect(e) {
 }
 
 function processReportFile(file) {
-  // 限制檔案大小為 10MB
-  const maxBytes = 10 * 1024 * 1024;
-  if (file.size > maxBytes) {
-    showToast('檔案大小超過限制 (最大 10MB)。', 'warning');
+  // 限制檔案大小為 50MB
+  if (file.size > MAX_UPLOAD_BYTES) {
+    showToast(`檔案大小超過限制 (最大 ${MAX_UPLOAD_MB}MB)。`, 'warning');
     return;
   }
 
-  showToast(`正在讀取檔案「${file.name}」...`, 'info');
-
-  const reader = new FileReader();
-  reader.onload = function(e) {
-    tempReportAttachment = {
-      name: file.name,
-      type: file.type,
-      size: file.size,
-      base64: e.target.result
-    };
-    renderReportAttachmentDisplay();
-    showToast(`檔案「${file.name}」已載入，請送出週報完成儲存！`, 'success');
+  // 直接暫存 File 物件，送出週報時再上傳至 Supabase Storage
+  tempReportAttachment = {
+    name: file.name,
+    type: file.type,
+    size: file.size,
+    file: file
   };
-  
-  reader.onerror = function() {
-    showToast('讀取檔案失敗。', 'danger');
-  };
-  
-  reader.readAsDataURL(file);
+  renderReportAttachmentDisplay();
+  showToast(`檔案「${file.name}」已選擇，請送出週報完成上傳與儲存！`, 'success');
 }
 
 async function submitWeeklyReport(e) {
@@ -2743,9 +2798,41 @@ async function submitWeeklyReport(e) {
   const now = new Date();
   const timeStr = `${now.getFullYear()}-${String(now.getMonth()+1).padStart(2,'0')}-${String(now.getDate()).padStart(2,'0')} ${String(now.getHours()).padStart(2,'0')}:${String(now.getMinutes()).padStart(2,'0')}`;
 
-  let customTextToSend = custom;
+  let attachmentPayloadToSave = null;
+  let newlyUploadedPath = null;
+
   if (tempReportAttachment) {
-    customTextToSend += "\n\n[report-attachment]" + JSON.stringify(tempReportAttachment);
+    if (tempReportAttachment.file instanceof File) {
+      const storagePath = buildStoragePath(`reports/${currentUser.id}/${selectedWeekId}`, tempReportAttachment.name);
+      showToast(`正在上傳週報附件「${tempReportAttachment.name}」...`, 'info');
+
+      const { error: uploadError } = await supabaseClient.storage
+        .from(STORAGE_BUCKET)
+        .upload(storagePath, tempReportAttachment.file, {
+          contentType: tempReportAttachment.type || 'application/octet-stream',
+          upsert: false
+        });
+
+      if (uploadError) {
+        showToast(`週報附件上傳失敗：${uploadError.message}`, 'danger');
+        return;
+      }
+
+      newlyUploadedPath = storagePath;
+      attachmentPayloadToSave = {
+        name: tempReportAttachment.name,
+        type: tempReportAttachment.type,
+        size: tempReportAttachment.size,
+        storagePath: storagePath
+      };
+    } else {
+      attachmentPayloadToSave = tempReportAttachment;
+    }
+  }
+
+  let customTextToSend = custom;
+  if (attachmentPayloadToSave) {
+    customTextToSend += "\n\n[report-attachment]" + JSON.stringify(attachmentPayloadToSave);
   }
 
   const { error } = await supabaseClient.from('reports').upsert({
@@ -2758,8 +2845,29 @@ async function submitWeeklyReport(e) {
   });
 
   if (error) {
+    if (newlyUploadedPath) {
+      await supabaseClient.storage.from(STORAGE_BUCKET).remove([newlyUploadedPath]);
+    }
     showToast(`提交週報失敗：${error.message}`, 'danger');
   } else {
+    const newSavedPath = attachmentPayloadToSave && attachmentPayloadToSave.storagePath
+      ? attachmentPayloadToSave.storagePath
+      : null;
+
+    // 若原本有舊的 Storage 檔案且已被取代或移除，順手清理舊檔
+    if (savedReportStoragePath && savedReportStoragePath !== newSavedPath) {
+      const { error: removeErr } = await supabaseClient.storage
+        .from(STORAGE_BUCKET)
+        .remove([savedReportStoragePath]);
+      if (removeErr) {
+        console.warn('清理舊週報附件失敗:', removeErr);
+      }
+    }
+
+    tempReportAttachment = attachmentPayloadToSave;
+    savedReportStoragePath = newSavedPath;
+    renderReportAttachmentDisplay();
+
     showToast('本週報告提交成功！', 'success');
     const hasBlocker = problems !== '' && problems !== '無' && !problems.includes('沒有');
     await logActivity(`${currentUser.name} 提交了 ${selectedWeekId} 週報。${hasBlocker ? '⚠️ 報告中標註了 Blockers 阻礙問題！' : ''}`);
@@ -2779,6 +2887,8 @@ function initReportsReviewDropdown() {
   });
 }
 
+let currentReviewReportAttachments = {};
+
 async function renderReportsReview() {
   if (!supabaseClient) return;
   const select = document.getElementById('review-week-select');
@@ -2794,6 +2904,7 @@ async function renderReportsReview() {
 
   const container = document.getElementById('reports-review-container');
   container.innerHTML = '';
+  currentReviewReportAttachments = {};
 
   if (rds.length === 0) {
     container.innerHTML = '<div style="text-align:center; color:var(--text-muted); padding:2rem;">目前沒有註冊的 RD 成員。</div>';
@@ -2825,6 +2936,7 @@ async function renderReportsReview() {
           const fileData = JSON.parse(parts[1]);
           const sizeLabel = getFriendlySize(fileData.size);
           const iconSvg = getFileIconSvg(fileData.type);
+          currentReviewReportAttachments[rd.id] = fileData;
           attachmentHtml = `
             <div style="margin-top:1rem; border-top: 1px dashed var(--border-color); padding-top: 1rem;">
               <div style="font-weight:600; color:var(--primary); font-size:0.9rem; margin-bottom:0.25rem;">週報附件：</div>
@@ -2837,7 +2949,7 @@ async function renderReportsReview() {
                   </div>
                 </div>
                 <div class="attachment-actions">
-                  <button type="button" class="attachment-btn download" onclick="downloadReportFile('${fileData.name.replace(/'/g, "\\'")}', '${fileData.base64}')" title="下載附件">
+                  <button type="button" class="attachment-btn download" onclick="downloadReviewReportAttachment('${rd.id}')" title="下載附件">
                     <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
                       <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4M7 10l5 5 5-5M12 15V3"/>
                     </svg>
@@ -2924,7 +3036,7 @@ async function exportSystemData(isSilent = false) {
     const processedTaskComments = [];
     const processedReports = [];
 
-    // 處理任務留言中的附件
+    // 處理任務留言中的附件 (支援 Supabase Storage 與舊版 Base64)
     if (task_comments.data) {
       for (let i = 0; i < task_comments.data.length; i++) {
         const comment = { ...task_comments.data[i] };
@@ -2932,11 +3044,23 @@ async function exportSystemData(isSilent = false) {
           try {
             const jsonStr = comment.text.substring('[file-attachment]'.length);
             const payload = JSON.parse(jsonStr);
-            if (payload.base64) {
+            const uniquePath = `task_comments/${comment.id || i}_${payload.name}`;
+
+            if (payload.storagePath) {
+              const { data: blob, error: dlErr } = await supabaseClient.storage
+                .from(STORAGE_BUCKET)
+                .download(payload.storagePath);
+              if (!dlErr && blob) {
+                zip.file(`attachments/${uniquePath}`, blob);
+                payload.path = `attachments/${uniquePath}`;
+                comment.text = '[file-attachment]' + JSON.stringify(payload);
+              } else {
+                console.warn('下載任務 Storage 附件失敗:', payload.storagePath, dlErr);
+              }
+            } else if (payload.base64) {
               const base64Data = payload.base64;
               const parts = base64Data.split(';base64,');
               const rawBase64 = parts[1] || parts[0];
-              const uniquePath = `task_comments/${comment.id || i}_${payload.name}`;
               
               // 寫入壓縮檔
               zip.file(`attachments/${uniquePath}`, rawBase64, { base64: true });
@@ -2954,7 +3078,7 @@ async function exportSystemData(isSilent = false) {
       }
     }
 
-    // 處理週報中的附件
+    // 處理週報中的附件 (支援 Supabase Storage 與舊版 Base64)
     if (reports.data) {
       for (let i = 0; i < reports.data.length; i++) {
         const report = { ...reports.data[i] };
@@ -2963,11 +3087,23 @@ async function exportSystemData(isSilent = false) {
             const parts = report.custom_text.split('\n\n[report-attachment]');
             const textPart = parts[0];
             const payload = JSON.parse(parts[1]);
-            if (payload.base64) {
+            const uniquePath = `reports/${report.id || i}_${payload.name}`;
+
+            if (payload.storagePath) {
+              const { data: blob, error: dlErr } = await supabaseClient.storage
+                .from(STORAGE_BUCKET)
+                .download(payload.storagePath);
+              if (!dlErr && blob) {
+                zip.file(`attachments/${uniquePath}`, blob);
+                payload.path = `attachments/${uniquePath}`;
+                report.custom_text = textPart + '\n\n[report-attachment]' + JSON.stringify(payload);
+              } else {
+                console.warn('下載週報 Storage 附件失敗:', payload.storagePath, dlErr);
+              }
+            } else if (payload.base64) {
               const base64Data = payload.base64;
               const partsB = base64Data.split(';base64,');
               const rawBase64 = partsB[1] || partsB[0];
-              const uniquePath = `reports/${report.id || i}_${payload.name}`;
               
               // 寫入壓縮檔
               zip.file(`attachments/${uniquePath}`, rawBase64, { base64: true });
@@ -3067,7 +3203,7 @@ async function importSystemData() {
 
     showToast('正在解析並還原附件檔案...', 'info');
 
-    // 2. 還原 task_comments 的 Base64
+    // 2. 還原 task_comments 附件並上傳至 Supabase Storage
     if (backupData.task_comments) {
       for (const comment of backupData.task_comments) {
         if (comment.text && comment.text.startsWith('[file-attachment]')) {
@@ -3077,10 +3213,18 @@ async function importSystemData() {
             if (payload.path) {
               const attachmentFile = zip.file(payload.path);
               if (attachmentFile) {
-                // 將 binary 轉回 base64
-                const base64Content = await attachmentFile.async("base64");
-                payload.base64 = `data:${payload.type};base64,${base64Content}`;
+                const blob = await attachmentFile.async("blob");
+                const targetPath = payload.storagePath || buildStoragePath(`tasks/${comment.task_id || 'restored'}`, payload.name);
+                const { error: upErr } = await supabaseClient.storage
+                  .from(STORAGE_BUCKET)
+                  .upload(targetPath, blob, {
+                    contentType: payload.type || 'application/octet-stream',
+                    upsert: true
+                  });
+                if (upErr) throw upErr;
+                payload.storagePath = targetPath;
                 delete payload.path;
+                delete payload.base64;
                 comment.text = '[file-attachment]' + JSON.stringify(payload);
               }
             }
@@ -3091,7 +3235,7 @@ async function importSystemData() {
       }
     }
 
-    // 3. 還原 reports 的 Base64
+    // 3. 還原 reports 附件並上傳至 Supabase Storage
     if (backupData.reports) {
       for (const report of backupData.reports) {
         if (report.custom_text && report.custom_text.includes('\n\n[report-attachment]')) {
@@ -3102,10 +3246,18 @@ async function importSystemData() {
             if (payload.path) {
               const attachmentFile = zip.file(payload.path);
               if (attachmentFile) {
-                // 將 binary 轉回 base64
-                const base64Content = await attachmentFile.async("base64");
-                payload.base64 = `data:${payload.type};base64,${base64Content}`;
+                const blob = await attachmentFile.async("blob");
+                const targetPath = payload.storagePath || buildStoragePath(`reports/${report.user_id || 'restored'}/${report.week_id || 'week'}`, payload.name);
+                const { error: upErr } = await supabaseClient.storage
+                  .from(STORAGE_BUCKET)
+                  .upload(targetPath, blob, {
+                    contentType: payload.type || 'application/octet-stream',
+                    upsert: true
+                  });
+                if (upErr) throw upErr;
+                payload.storagePath = targetPath;
                 delete payload.path;
+                delete payload.base64;
                 report.custom_text = textPart + '\n\n[report-attachment]' + JSON.stringify(payload);
               }
             }
@@ -3280,13 +3432,13 @@ async function handleDeleteRd(rdId) {
 }
 
 // 全域下載週報附件函數
+window.downloadReviewReportAttachment = async function(rdId) {
+  const fileData = currentReviewReportAttachments[rdId];
+  await downloadFileAttachment(fileData);
+};
+
 window.downloadReportFile = function(name, base64) {
-  const link = document.createElement('a');
-  link.href = base64;
-  link.download = name;
-  document.body.appendChild(link);
-  link.click();
-  document.body.removeChild(link);
+  triggerDownloadLink(base64, name);
   showToast(`開始下載週報附件：${name}`, 'success');
 };
 
