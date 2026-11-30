@@ -204,22 +204,22 @@ async function ensureDefaultUsersAndProjects() {
             user_id: ken.id,
             week_id: currentWeekVal,
             days: {
-              monday:    [0, 1, 1, 0, 0, 2, 2, 0, 0, 0],
-              tuesday:   [0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
-              wednesday: [0, 0, 0, 0, 0, 2, 2, 1, 1, 0],
-              thursday:  [1, 1, 0, 0, 0, 0, 0, 0, 0, 0],
-              friday:    [0, 0, 0, 0, 0, 2, 2, 2, 0, 0]
+              monday:    [0, 1, 1, 0, 3, 2, 2, 0, 0, 0, 0, 0, 0],
+              tuesday:   [0, 0, 0, 0, 3, 0, 0, 0, 0, 0, 0, 0, 0],
+              wednesday: [0, 0, 0, 0, 3, 2, 2, 1, 1, 0, 0, 0, 0],
+              thursday:  [1, 1, 0, 0, 3, 0, 0, 0, 0, 0, 0, 0, 0],
+              friday:    [0, 0, 0, 0, 3, 2, 2, 2, 0, 0, 0, 0, 0]
             }
           },
           {
             user_id: alice.id,
             week_id: currentWeekVal,
             days: {
-              monday:    [0, 1, 1, 0, 0, 2, 2, 0, 0, 0],
-              tuesday:   [0, 0, 0, 1, 1, 0, 0, 0, 0, 0],
-              wednesday: [0, 0, 0, 0, 0, 2, 2, 0, 0, 0],
-              thursday:  [1, 1, 0, 0, 0, 2, 2, 0, 0, 0],
-              friday:    [0, 0, 0, 0, 0, 0, 0, 2, 2, 0]
+              monday:    [0, 1, 1, 0, 3, 2, 2, 0, 0, 0, 0, 0, 0],
+              tuesday:   [0, 0, 0, 1, 3, 0, 0, 0, 0, 0, 0, 0, 0],
+              wednesday: [0, 0, 0, 0, 3, 2, 2, 0, 0, 0, 0, 0, 0],
+              thursday:  [1, 1, 0, 0, 3, 2, 2, 0, 0, 0, 0, 0, 0],
+              friday:    [0, 0, 0, 0, 3, 0, 0, 2, 2, 0, 0, 0, 0]
             }
           }
         ]);
@@ -277,8 +277,14 @@ const HOUR_SLOTS = [
   '14:00-15:00',
   '15:00-16:00',
   '16:00-17:00',
-  '17:00-18:00'
+  '17:00-18:00',
+  '18:00-19:00',
+  '19:00-20:00',
+  '20:00-21:00'
 ];
+
+const OVERTIME_START_INDEX = 10; // 18:00-21:00 為加班時段 (索引 10, 11, 12)
+const OVERTIME_STATE = 4;        // 加班勾選狀態值
 
 const WEEKDAYS = {
   monday: '星期一',
@@ -1022,56 +1028,97 @@ async function renderRdScheduleGrid() {
       user_id: currentUser.id,
       week_id: selectedWeekId,
       days: {
-        monday: Array(10).fill(0),
-        tuesday: Array(10).fill(0),
-        wednesday: Array(10).fill(0),
-        thursday: Array(10).fill(0),
-        friday: Array(10).fill(0)
+        monday: Array(HOUR_SLOTS.length).fill(0),
+        tuesday: Array(HOUR_SLOTS.length).fill(0),
+        wednesday: Array(HOUR_SLOTS.length).fill(0),
+        thursday: Array(HOUR_SLOTS.length).fill(0),
+        friday: Array(HOUR_SLOTS.length).fill(0)
       }
     };
   }
 
-  // 強制設定中午 12:00-13:00 (索引 4) 為休息時間 (state 3)
+  // 向下相容舊的 10 時段資料：補齊 18:00-21:00 加班欄位，並強制鎖定中午 12:00-13:00 (索引 4) 為休息時間 (state 3)
+  if (!userSchedule.days) userSchedule.days = {};
   Object.keys(WEEKDAYS).forEach(dayKey => {
-    if (userSchedule.days && userSchedule.days[dayKey]) {
-      userSchedule.days[dayKey][4] = 3;
+    if (!Array.isArray(userSchedule.days[dayKey])) {
+      userSchedule.days[dayKey] = Array(HOUR_SLOTS.length).fill(0);
+    } else {
+      while (userSchedule.days[dayKey].length < HOUR_SLOTS.length) {
+        userSchedule.days[dayKey].push(0);
+      }
     }
+    userSchedule.days[dayKey][4] = 3;
   });
 
   tempRdSchedule = JSON.parse(JSON.stringify(userSchedule));
 
-  for (let slotIndex = 0; slotIndex < 10; slotIndex++) {
+  for (let slotIndex = 0; slotIndex < HOUR_SLOTS.length; slotIndex++) {
+    const isOvertimeSlot = slotIndex >= OVERTIME_START_INDEX;
+    const isOvertimeStart = slotIndex === OVERTIME_START_INDEX;
+
     const timeCell = document.createElement('div');
-    timeCell.className = 'grid-cell time-label';
-    timeCell.innerText = HOUR_SLOTS[slotIndex];
+    timeCell.className = `grid-cell time-label${isOvertimeSlot ? ' overtime-row' : ''}${isOvertimeStart ? ' overtime-row-start' : ''}`;
+    if (isOvertimeSlot) {
+      timeCell.innerHTML = `<div class="time-slot-wrap"><span>${HOUR_SLOTS[slotIndex]}</span><span class="overtime-tag">加班</span></div>`;
+    } else {
+      timeCell.innerText = HOUR_SLOTS[slotIndex];
+    }
     grid.appendChild(timeCell);
 
     Object.keys(WEEKDAYS).forEach(dayKey => {
       const state = tempRdSchedule.days[dayKey][slotIndex];
       const cell = document.createElement('div');
-      cell.className = 'grid-cell';
+      cell.className = `grid-cell${isOvertimeSlot ? ' overtime-row' : ''}${isOvertimeStart ? ' overtime-row-start' : ''}`;
 
-      const card = document.createElement('div');
-      card.className = `slot-card state-${state}`;
-      card.id = `slot-${dayKey}-${slotIndex}`;
-      card.innerText = getSlotStateText(state);
+      if (isOvertimeSlot) {
+        const isChecked = state === OVERTIME_STATE;
+        const labelCard = document.createElement('label');
+        labelCard.className = `slot-card overtime-slot ${isChecked ? 'state-4' : 'overtime-off'}`;
+        labelCard.id = `slot-${dayKey}-${slotIndex}`;
 
-      if (slotIndex === 4) {
-        // 鎖定休息時間不允許編輯
-        card.className = 'slot-card state-3';
-        card.style.cursor = 'not-allowed';
-      } else {
-        card.addEventListener('click', () => {
-          let currState = tempRdSchedule.days[dayKey][slotIndex];
-          let nextState = (currState + 1) % 3;
+        const checkbox = document.createElement('input');
+        checkbox.type = 'checkbox';
+        checkbox.className = 'overtime-checkbox';
+        checkbox.checked = isChecked;
+
+        const textSpan = document.createElement('span');
+        textSpan.className = 'overtime-label-text';
+        textSpan.innerText = isChecked ? '已勾選加班' : '加班';
+
+        checkbox.addEventListener('change', () => {
+          const nextState = checkbox.checked ? OVERTIME_STATE : 0;
           tempRdSchedule.days[dayKey][slotIndex] = nextState;
-          
-          card.className = `slot-card state-${nextState}`;
-          card.innerText = getSlotStateText(nextState);
+          labelCard.className = `slot-card overtime-slot ${checkbox.checked ? 'state-4' : 'overtime-off'}`;
+          textSpan.innerText = checkbox.checked ? '已勾選加班' : '加班';
         });
+
+        labelCard.appendChild(checkbox);
+        labelCard.appendChild(textSpan);
+        cell.appendChild(labelCard);
+      } else {
+        const card = document.createElement('div');
+        card.className = `slot-card state-${state}`;
+        card.id = `slot-${dayKey}-${slotIndex}`;
+        card.innerText = getSlotStateText(state);
+
+        if (slotIndex === 4) {
+          // 鎖定休息時間不允許編輯
+          card.className = 'slot-card state-3';
+          card.style.cursor = 'not-allowed';
+        } else {
+          card.addEventListener('click', () => {
+            let currState = tempRdSchedule.days[dayKey][slotIndex];
+            let nextState = (currState + 1) % 3;
+            tempRdSchedule.days[dayKey][slotIndex] = nextState;
+            
+            card.className = `slot-card state-${nextState}`;
+            card.innerText = getSlotStateText(nextState);
+          });
+        }
+
+        cell.appendChild(card);
       }
 
-      cell.appendChild(card);
       grid.appendChild(cell);
     });
   }
@@ -1081,6 +1128,7 @@ function getSlotStateText(state) {
   if (state === 1) return '會議/忙碌';
   if (state === 2) return '有課程上課';
   if (state === 3) return '休息時間';
+  if (state === OVERTIME_STATE) return '加班';
   return '空閒/工作';
 }
 
@@ -1097,7 +1145,7 @@ async function saveRdSchedule() {
     showToast(`儲存失敗：${error.message}`, 'danger');
   } else {
     showToast('本週行程已儲存成功！', 'success');
-    await logActivity(`${currentUser.name} 儲存了 ${selectedWeekId} 的上課與忙碌行程。`);
+    await logActivity(`${currentUser.name} 儲存了 ${selectedWeekId} 的工作與加班行程。`);
   }
 }
 
@@ -1153,15 +1201,22 @@ async function renderHeatmap() {
     .select('*')
     .eq('week_id', selectedWeekId);
 
-  for (let slotIndex = 0; slotIndex < 10; slotIndex++) {
+  for (let slotIndex = 0; slotIndex < HOUR_SLOTS.length; slotIndex++) {
+    const isOvertimeSlot = slotIndex >= OVERTIME_START_INDEX;
+    const isOvertimeStart = slotIndex === OVERTIME_START_INDEX;
+
     const timeCell = document.createElement('div');
-    timeCell.className = 'grid-cell time-label';
-    timeCell.innerText = HOUR_SLOTS[slotIndex];
+    timeCell.className = `grid-cell time-label${isOvertimeSlot ? ' overtime-row' : ''}${isOvertimeStart ? ' overtime-row-start' : ''}`;
+    if (isOvertimeSlot) {
+      timeCell.innerHTML = `<div class="time-slot-wrap"><span>${HOUR_SLOTS[slotIndex]}</span><span class="overtime-tag">加班</span></div>`;
+    } else {
+      timeCell.innerText = HOUR_SLOTS[slotIndex];
+    }
     grid.appendChild(timeCell);
 
     Object.keys(WEEKDAYS).forEach(dayKey => {
       const cell = document.createElement('div');
-      cell.className = 'grid-cell';
+      cell.className = `grid-cell${isOvertimeSlot ? ' overtime-row' : ''}${isOvertimeStart ? ' overtime-row-start' : ''}`;
 
       const card = document.createElement('div');
 
@@ -1169,6 +1224,38 @@ async function renderHeatmap() {
         // 中午休息時段
         card.className = 'slot-card state-3';
         card.innerHTML = '<span style="font-weight:700;">休息時間</span>';
+        cell.appendChild(card);
+        grid.appendChild(cell);
+        return;
+      }
+
+      if (isOvertimeSlot) {
+        let overtimeCount = 0;
+        let overtimeNames = [];
+
+        if (schedules) {
+          schedules.forEach(sched => {
+            const rdInfo = rds.find(r => r.id === sched.user_id);
+            const name = rdInfo ? rdInfo.name : '未知';
+            const state = (sched.days && sched.days[dayKey] && sched.days[dayKey].length > slotIndex)
+              ? sched.days[dayKey][slotIndex]
+              : 0;
+
+            if (state === OVERTIME_STATE) {
+              overtimeCount++;
+              overtimeNames.push(name);
+            }
+          });
+        }
+
+        if (overtimeCount > 0) {
+          card.className = 'slot-card hotspot-overtime';
+          card.innerHTML = `<span style="font-weight:700;">${overtimeCount}人加班</span><span style="font-size:0.7rem; opacity:0.9;">(${overtimeNames.join(',')})</span>`;
+        } else {
+          card.className = 'slot-card overtime-empty';
+          card.innerText = '無人加班';
+        }
+
         cell.appendChild(card);
         grid.appendChild(cell);
         return;
