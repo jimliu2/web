@@ -556,7 +556,7 @@ select, select.form-control, select option, input, textarea {
   cursor: not-allowed !important;
 }
 
-/* Overtime Schedule Slots (18:00-21:00) */
+/* Overtime Schedule Slots (17:00-21:00) */
 .grid-cell.overtime-row {
   background-color: rgba(245, 158, 11, 0.03);
 }

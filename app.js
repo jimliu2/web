@@ -283,7 +283,7 @@ const HOUR_SLOTS = [
   '20:00-21:00'
 ];
 
-const OVERTIME_START_INDEX = 10; // 18:00-21:00 為加班時段 (索引 10, 11, 12)
+const OVERTIME_START_INDEX = 9; // 17:00-21:00 為加班時段 (索引 9, 10, 11, 12)
 const OVERTIME_STATE = 4;        // 加班勾選狀態值
 
 // 附件上傳設定 (Supabase Storage)
@@ -1104,7 +1104,7 @@ async function renderRdScheduleGrid() {
     };
   }
 
-  // 向下相容舊的 10 時段資料：補齊 18:00-21:00 加班欄位，並強制鎖定中午 12:00-13:00 (索引 4) 為休息時間 (state 3)
+  // 向下相容舊的 10 時段資料：補齊加班欄位、將加班時段非加班狀態正規化為 0，並強制鎖定中午 12:00-13:00 (索引 4) 為休息時間 (state 3)
   if (!userSchedule.days) userSchedule.days = {};
   Object.keys(WEEKDAYS).forEach(dayKey => {
     if (!Array.isArray(userSchedule.days[dayKey])) {
@@ -1115,6 +1115,11 @@ async function renderRdScheduleGrid() {
       }
     }
     userSchedule.days[dayKey][4] = 3;
+    for (let i = OVERTIME_START_INDEX; i < HOUR_SLOTS.length; i++) {
+      if (userSchedule.days[dayKey][i] !== OVERTIME_STATE) {
+        userSchedule.days[dayKey][i] = 0;
+      }
+    }
   });
 
   tempRdSchedule = JSON.parse(JSON.stringify(userSchedule));
